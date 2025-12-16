@@ -4,19 +4,23 @@ const User = require('../models/User');
 const { checkTopPlannerBadge } = require('../utils/badgeUtils');
 const { checkSpeedyVoterBadge } = require('../utils/badgeUtils');
 const Group = require("../models/Group");
+const SubscriptionPlan = require('../models/SubscriptionPlan');
 const createNotification = require('../utils/createNotification');
+const { sendPushNotification } = require('../services/notificationService');
 const { validationResult } = require("express-validator");
 
 exports.createEvent = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      status: false,
+      message: errors.array()[0].msg,
+    });
+  }
+
   try {
-    const { name, location, description, votingTime, dates, invitationCustomization } = req.body;
+    const { name, location, description, votingTime, dates, invitationCustomization, eventType } = req.body;
     const userId = req.user.id;
-
-    // Validate required fields
-    if (!name || !location || !description || !votingTime || !dates) {
-      return res.status(400).json({ status: false, message: "All fields are required" });
-    }
-
     // Find user
     const user = await User.findById(userId);
     if (!user) {
@@ -24,29 +28,18 @@ exports.createEvent = async (req, res) => {
       return res.status(404).json({ status: false, message: "User not found" });
     }
 
-    // Check subscription status
-    const now = new Date();
-    const subscription = user.subscription;
-    const hasPremium = subscription &&
-      subscription.status === 'active' &&
-      new Date(subscription.expiryDate) > now;
+    const plan = req.plan;
+    const subscription = req.subscription;
 
-    // Check if user already has an event if subscription is not active
-    if (!hasPremium) {
-      const existingEvent = await Event.findOne({ createdBy: userId });
-      if (existingEvent) {
-        return res.status(400).json({
-          status: false,
-          message: "You cannot create more than one event. Please upgrade your subscription."
-        });
+    // Handle theme selection - only Plan 2 and Plan 3 can use custom themes
+    let selectedTheme = "Theme1"; // Default theme
+    if (plan && (plan.duration === 'month' || plan.duration === 'year')) {
+      // Plan 2 (monthly) and Plan 3 (yearly) can use custom themes
+      if (invitationCustomization?.theme) {
+        selectedTheme = invitationCustomization.theme;
       }
     }
-
-    // Handle theme selection
-    let selectedTheme = "Theme1"; // Default theme
-    if (hasPremium && invitationCustomization?.theme) {
-      selectedTheme = invitationCustomization.theme;
-    }
+    // Plan 1 (lifetime) always uses default Theme1
 
     // Create event
     const newEvent = new Event({
@@ -57,46 +50,61 @@ exports.createEvent = async (req, res) => {
       dates,
       type: "Planned",
       createdBy: userId,
+      eventType,
       invitationCustomization: { theme: selectedTheme },
     });
+
+    // If event is public, automatically assign all users
+    if (eventType === "Public") {
+      const allUsers = await User.find({ status: true }, '_id');
+      newEvent.invitedUsers = allUsers.map(user => user._id);
+      console.log(`✅ Public event created: ${allUsers.length} users automatically assigned`);
+    }
 
     // Save the event to MongoDB
     await newEvent.save();
 
-    // Create a new group (chatroom) for the event using eventId as groupId
+    // Post-create: increment counter for lifetime plans only
+    if (plan && plan.duration === 'lifetime') {
+      user.subscription.eventsCreated = (user.subscription.eventsCreated || 0) + 1;
+      await user.save();
+    }
+
     const newGroup = new Group({
-      eventId: newEvent._id,  // Use the eventId as the groupId
-      members: [{ user: userId, role: "planner" }]  // Add the planner as the first member
+      eventId: newEvent._id,
+      members: [{ user: userId, role: "planner" }]
     });
 
-    // Save the group to MongoDB
     await newGroup.save();
 
-    // Set the event's groupId to be the same as eventId
-    newEvent.groupId = newEvent._id;  // Use eventId as groupId
+    newEvent.groupId = newEvent._id;
     await newEvent.save();
 
-    // Optional badge check logic
     await checkTopPlannerBadge(userId);
 
-    // Format response like "planned list"
+    const baseUrl =
+    process.env.NODE_ENV === "production"
+        ? process.env.LIVE_URL
+        : process.env.LOCAL_URL;
+
     const responseData = {
       id: newEvent._id,
-      name: newEvent.name,
-      location: newEvent.location,
-      description: newEvent.description,
-      invitationCustomization: newEvent.invitationCustomization,
-      type: newEvent.type,
+      name: newEvent.name || "",
+      location: newEvent.location || "",
+      description: newEvent.description || "",
+      invitationCustomization: newEvent.invitationCustomization || "",
+      type: newEvent.type || "",
+      eventType: newEvent.eventType || "",
       creatorProfilePicture: {
         name: user.firstName || "Updated Firstname",
         profilePicture: user.profilePicture
-          ? `${process.env.LIVE_URL}/${user.profilePicture.replace(/\\/g, "/")}`
+          ? `${baseUrl}/${user.profilePicture.replace(/\\/g, "/")}`
           : "",
       },
       voteCount: newEvent.votes ? newEvent.votes.length : 0,
       votersProfilePictures: [],
       finalizedDate: { date: "", timeSlot: "" },
-      groupId: newEvent._id,  // Return the eventId as groupId
+      invitedUsersCount: newEvent.invitedUsers ? newEvent.invitedUsers.length : 0,
     };
 
     return res.status(200).json({
@@ -110,6 +118,139 @@ exports.createEvent = async (req, res) => {
   }
 };
 
+exports.EditEvent = async (req, res) => {
+  try {
+
+    const { eventId } = req.params;
+
+    const event = await Event.findById(eventId);
+    if (!event) {
+      return res.status(404).json({ status: false, message: "Event not found" });
+    }
+
+    formattedEvent = {
+      id: event._id,
+      name: event.name,
+      description: event.description,
+
+    }
+    return res.status(200).json({
+      status: true,
+      message: "Event fetched successfully",
+      data: formattedEvent
+    });
+
+  } catch (error) {
+    console.error("Edit Event Error:", error);
+    return res.status(500).json({
+      status: false,
+      message: "Server error"
+    });
+  }
+
+}
+
+exports.updateEvent = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      status: false,
+      message: errors.array()[0].msg,
+    });
+  }
+
+  try {
+    const { eventId } = req.params;
+    const { name, description } = req.body;
+    const userId = req.user.id;
+
+    // Validate required fields
+    if (!name || !description) {
+      return res.status(400).json({
+        status: false,
+        message: "Name and description are required"
+      });
+    }
+
+    // Find the event
+    const event = await Event.findById(eventId);
+    if (!event) {
+      return res.status(404).json({
+        status: false,
+        message: "Event not found"
+      });
+    }
+
+    // Check if user is the creator of the event
+    if (event.createdBy.toString() !== userId) {
+      return res.status(403).json({
+        status: false,
+        message: "You can only update events you created"
+      });
+    }
+
+    // Update only name and description
+    event.name = name;
+    event.description = description;
+    await event.save();
+
+    res.status(200).json({
+      status: true,
+      message: "Event updated successfully",
+      data: {
+        id: event._id,
+        name: event.name,
+        description: event.description
+      }
+    });
+
+  } catch (error) {
+    console.error("Update Event Error:", error);
+    res.status(500).json({
+      status: false,
+      message: "Server error"
+    });
+  }
+};
+
+exports.deleteEvent = async (req, res) => {
+  try {
+    const { eventId } = req.params;
+    const userId = req.user.id;
+
+    const event = await Event.findById(eventId);
+    if (!event) {
+      return res.status(404).json({
+        status: false,
+        message: "Event not found"
+      });
+    }
+
+    // Check if user is the creator of the event
+    if (event.createdBy.toString() !== userId) {
+      return res.status(403).json({
+        status: false,
+        message: "You can only delete events you created"
+      });
+    }
+
+    // Delete the event
+    await Event.findByIdAndDelete(eventId);
+
+    res.status(200).json({
+      status: true,
+      message: "Event deleted successfully"
+    });
+
+  } catch (error) {
+    console.error("Delete Event Error:", error);
+    res.status(500).json({
+      status: false,
+      message: "Server error"
+    });
+  }
+};
+
 exports.getAllEvents = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -120,8 +261,17 @@ exports.getAllEvents = async (req, res) => {
       .populate({ path: "votes.user", select: "profilePicture _id voteType" });
 
     if (events.length === 0) {
-      return res.status(404).json({ status: false, message: "No events found" });
+      return res.status(200).json({
+        status: true,
+        message: "No events found for this user",
+        data: []
+      });
     }
+
+    const baseUrl =
+      process.env.NODE_ENV === "production"
+        ? process.env.LIVE_URL
+        : process.env.LOCAL_URL;
 
     const modifiedEvents = events.map(event => {
       const votesByDateMap = {};
@@ -141,12 +291,12 @@ exports.getAllEvents = async (req, res) => {
         // Increment only for "yes" votes
         votesByDateMap[voteDateStr].count++;
 
-        if (vote.user && vote.user.profilePicture) {
+        if (vote.user && vote.user.profilePicture && baseUrl) {
           votesByDateMap[voteDateStr].votersProfilePictures.set(
             vote.user._id.toString(),
             {
               userId: vote.user._id,
-              profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`
+              profilePicture: `${baseUrl}/${vote.user.profilePicture.replace(/\\/g, "/")}`
             }
           );
         }
@@ -168,8 +318,8 @@ exports.getAllEvents = async (req, res) => {
 
       const creatorProfilePictureUrl = {
         name: event.createdBy?.first_name || "",
-        profilePicture: event.createdBy?.profilePicture
-          ? `${process.env.LIVE_URL}/${event.createdBy.profilePicture.replace(/\\/g, "/")}`
+        profilePicture: event.createdBy?.profilePicture && baseUrl
+          ? `${baseUrl}/${event.createdBy.profilePicture.replace(/\\/g, "/")}`
           : ""
       };
 
@@ -187,21 +337,22 @@ exports.getAllEvents = async (req, res) => {
         description: event.description || "",
         invitationCustomization: event.invitationCustomization || "",
         type: event.type,
+        eventType: event.eventType || "",
         creatorProfilePicture: creatorProfilePictureUrl,
         voteCount: event.votes.filter(vote => vote.voteType === "yes").length,
         votersProfilePictures: Array.from(
           new Map(
             event.votes
-              .filter(vote => vote.voteType === "yes" && vote.user?.profilePicture)
+              .filter(vote => vote.voteType === "yes" && vote.user?.profilePicture && baseUrl)
               .map(vote => [
                 vote.user._id.toString(),
                 {
                   userId: vote.user._id,
-                  profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`
+                  profilePicture: `${baseUrl}/${vote.user.profilePicture.replace(/\\/g, "/")}`
                 }
               ])
           ).values()
-        ), // Unique voters across whole event
+        ),
         finalizedDate
       };
     });
@@ -225,7 +376,6 @@ exports.getEventById = async (req, res) => {
       .populate({ path: 'createdBy', select: 'first_name' })
       .populate({ path: 'votes.user', select: 'profilePicture first_name last_name _id' })
       .populate({ path: 'invitedUsers', select: 'profilePicture _id first_name last_name' })
-
 
 
     if (!event) {
@@ -282,30 +432,27 @@ exports.getEventById = async (req, res) => {
       remainingTimeText = "Voting is no longer available — the event is already final.";
     }
 
-    console.log('Remaining Voting Time:', remainingTimeText);
-
-    // Build map: votes per date and time slot, counting only "yes" votes
     const votesByDateAndTimeSlotMap = {};
 
     event.votes.forEach(vote => {
       console.log(`Processing vote: ${vote.user._id} - ${vote.voteType} on ${vote.date} for ${vote.timeSlot}`);
       if (!vote.date || !vote.timeSlot) return;
 
-      const voteDateStr = new Date(vote.date).toISOString().split('T')[0]; // Format the date to YYYY-MM-DD
-      const voteTimeSlot = vote.timeSlot; // Afternoon, Evening, etc.
+      const voteDateStr = new Date(vote.date).toISOString().split('T')[0];
+      const voteTimeSlot = vote.timeSlot;
 
-      const voteKey = `${voteDateStr}-${voteTimeSlot}`; // Create a key based on date and time slot
+      const voteKey = `${voteDateStr}-${voteTimeSlot}`;
 
       if (!votesByDateAndTimeSlotMap[voteKey]) {
         votesByDateAndTimeSlotMap[voteKey] = {
           count: 0,
           votersProfilePictures: [],
-          userVoteTypes: {} // Store each user's voteType for the date-time slot combination
+          userVoteTypes: {}
         };
       }
 
       if (vote.voteType === 'yes') {
-        votesByDateAndTimeSlotMap[voteKey].count++; // Increment only for "yes" votes
+        votesByDateAndTimeSlotMap[voteKey].count++;
       }
 
       if (vote.user && vote.voteType === 'yes' && vote.user.profilePicture) {
@@ -321,36 +468,33 @@ exports.getEventById = async (req, res) => {
       }
     });
 
-    console.log('Votes by Date and Time Slot Map:', votesByDateAndTimeSlotMap);
 
-    // Build final dates array with time slots (Morning, Afternoon, Evening)
     const datesWithVotes = event.dates.map(d => {
       const eventDateStr = new Date(d.date).toISOString().split('T')[0];
 
       // Ensure the time slot passed during event creation is included
-      const timeSlots = [d.timeSlot]; // Only the time slot passed during event creation
+      const timeSlots = [d.timeSlot];
       const dateVotes = timeSlots.map(timeSlot => {
         const voteKey = `${eventDateStr}-${timeSlot}`;
         const thisDateVotes = votesByDateAndTimeSlotMap[voteKey] || {};
 
-        // Check if the current user has voted, and return their vote type ("yes" or "no")
-        const currentUserVoteType = thisDateVotes.userVoteTypes?.[req.user.id] || ""; // Shows the current user's vote
 
-        console.log(`Current user vote for ${timeSlot} on ${eventDateStr}:`, currentUserVoteType);
+        const currentUserVoteType = thisDateVotes.userVoteTypes?.[req.user.id] || "";
+
+
 
         return {
           date: formatWeekdayDate(d.date),
           timeSlot: timeSlot,
-          voteCount: thisDateVotes.count || 0, // Only count "yes" votes
-          voteType: currentUserVoteType, // Show the user's vote type (either "yes" or "no")
+          voteCount: thisDateVotes.count || 0,
+          voteType: currentUserVoteType,
           votersProfilePictures: thisDateVotes.votersProfilePictures || [],
         };
       });
 
-      return dateVotes;  // Return the timeSlots for each date
-    }).flat(); // Use flat() to merge the time slots array into a single array
+      return dateVotes;
+    }).flat();
 
-    console.log('Final Dates with Votes:', datesWithVotes);
 
     const invitedUsersProfilePics = event.invitedUsers.map(u => ({
       userId: u._id,
@@ -377,6 +521,7 @@ exports.getEventById = async (req, res) => {
       id: event._id,
       name: event.name || "",
       location: event.location || "",
+      eventType: event.eventType || "",
       description: event.description || "",
       invitationCustomization: invitationCustomization,
       invitedUsersCount: event.invitedUsers.length || 0,
@@ -389,7 +534,6 @@ exports.getEventById = async (req, res) => {
       groupId: group?._id || ''
     };
 
-    console.log('Event Details:', eventDetails);
 
     res.status(200).json({ status: true, message: 'Event Fetched Successfully', data: eventDetails });
   } catch (error) {
@@ -474,11 +618,6 @@ exports.AcceptInvite = async (req, res) => {
     });
   }
 };
-
-
-
-
-
 
 
 exports.handleInviteLink = async (req, res) => {
@@ -601,6 +740,11 @@ exports.getInvitedEventDetailsForVoting = async (req, res) => {
       finalizedDate = getFormattedDate(event.finalizedDate.date);
     }
 
+    const baseUrl =
+    process.env.NODE_ENV === "production"
+        ? process.env.LIVE_URL
+        : process.env.LOCAL_URL;
+        
     // Construct event details response
     const eventDetails = {
       eventId: event._id,
@@ -610,7 +754,7 @@ exports.getInvitedEventDetailsForVoting = async (req, res) => {
       creator: {
         name: event.createdBy?.first_name || '',
         profilePicture: event.createdBy?.profilePicture
-          ? `${process.env.LIVE_URL}/${event.createdBy.profilePicture.replace(/\\/g, '/')}`
+          ? `${baseUrl}/${event.createdBy.profilePicture.replace(/\\/g, '/')}`
           : '',
       },
       dates: datesWithFormattedDate,
@@ -633,6 +777,14 @@ exports.getInvitedEventDetailsForVoting = async (req, res) => {
 
 // Validation Done
 exports.voteOnEvent = async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      status: false,
+      message: errors.array()[0].msg,
+    });
+  }
+
   const { eventId } = req.params;
   const { selectedDate, voteType, selectedTimeSlot } = req.body;
   const userId = req.user.id;
@@ -783,7 +935,7 @@ exports.voteOnEvent = async (req, res) => {
       message: "Server error",
     });
   }
-}
+};
 
 
 exports.getInvitedEvents = async (req, res) => {
@@ -794,7 +946,7 @@ exports.getInvitedEvents = async (req, res) => {
       invitedUsers: userId,
       createdBy: { $ne: userId },
     })
-      .sort({ createdAt: -1 }) 
+      .sort({ createdAt: -1 })
 
       .populate({
         path: "createdBy",
@@ -806,10 +958,10 @@ exports.getInvitedEvents = async (req, res) => {
       });
 
     if (events.length === 0) {
-      console.log("No invited events found for user.");
-      return res.status(404).json({
-        status: false,
+      return res.status(200).json({
+        status: true,
         message: "No invited events found for the user.",
+        data: []
       });
     }
 
@@ -902,7 +1054,7 @@ exports.getInvitedEvents = async (req, res) => {
           profilePicture: creatorProfilePictureUrl
         },
         voteCount: yesVotes.length,
-        votersProfilePictures: Array.from(uniqueVotersMap.values()), // ✅ unique profiles only
+        votersProfilePictures: Array.from(uniqueVotersMap.values()),
         finalizedDate
       };
     });
@@ -921,10 +1073,6 @@ exports.getInvitedEvents = async (req, res) => {
     });
   }
 };
-
-
-
-
 
 exports.getVotersByDate = async (req, res) => {
   try {
@@ -956,17 +1104,17 @@ exports.getVotersByDate = async (req, res) => {
     const selectedDateISO = new Date(selectedDate).toISOString().split('T')[0];
     const normalizedQueryTimeSlot = timeSlot.trim().toLowerCase();
 
-    console.log(`🔍 Requested Date: ${selectedDateISO}, TimeSlot: ${normalizedQueryTimeSlot}`);
-    console.log(`📦 Total Votes Found: ${event.votes.length}`);
+    // console.log(`🔍 Requested Date: ${selectedDateISO}, TimeSlot: ${normalizedQueryTimeSlot}`);
+    // console.log(`📦 Total Votes Found: ${event.votes.length}`);
 
     // Log all vote details
     event.votes.forEach((vote, index) => {
-      console.log(`🔸 Vote #${index + 1}`);
-      console.log(`  └ date: ${new Date(vote.date).toISOString()}`);
-      console.log(`  └ voteDateISO: ${new Date(vote.date).toISOString().split('T')[0]}`);
-      console.log(`  └ voteType: ${vote.voteType}`);
-      console.log(`  └ timeSlot: ${vote.timeSlot}`);
-      console.log(`  └ timeSlot(normalized): ${vote.timeSlot?.trim().toLowerCase()}`);
+      // console.log(`🔸 Vote #${index + 1}`);
+      // console.log(`  └ date: ${new Date(vote.date).toISOString()}`);
+      // console.log(`  └ voteDateISO: ${new Date(vote.date).toISOString().split('T')[0]}`);
+      // console.log(`  └ voteType: ${vote.voteType}`);
+      // console.log(`  └ timeSlot: ${vote.timeSlot}`);
+      // console.log(`  └ timeSlot(normalized): ${vote.timeSlot?.trim().toLowerCase()}`);
     });
 
     const votersForDate = event.votes.filter(vote => {
@@ -975,11 +1123,10 @@ exports.getVotersByDate = async (req, res) => {
 
       const match =
         voteDateISO === selectedDateISO &&
-        normalizedVoteTimeSlot === normalizedQueryTimeSlot &&
-        vote.voteType === 'yes';
+        normalizedVoteTimeSlot === normalizedQueryTimeSlot;
 
       if (match) {
-        console.log(`✅ Matched vote: user ${vote.user?.first_name || 'Unknown'}`);
+        // console.log(`✅ Matched vote: user ${vote.user?.first_name || 'Unknown'} - ${vote.voteType}`);
       }
 
       return match;
@@ -988,10 +1135,11 @@ exports.getVotersByDate = async (req, res) => {
       name: vote.user.first_name,
       profilePicture: vote.user.profilePicture
         ? `${process.env.LIVE_URL}/${vote.user.profilePicture.replace(/\\/g, '/')}`
-        : ""
+        : "",
+      voteType: vote.voteType
     }));
 
-    console.log(`✅ Total Voters Matched: ${votersForDate.length}`);
+    // console.log(`✅ Total Voters Matched: ${votersForDate.length}`);
 
     res.status(200).json({
       status: true,
@@ -1015,12 +1163,11 @@ exports.getVotersByDate = async (req, res) => {
   }
 };
 
-
 // Validation Done 
 exports.finalizeEventDate = async (req, res) => {
   try {
     const { eventId } = req.params;
-    const { selectedDate, selectedTimeSlot } = req.body; // Get both selectedDate and selectedTimeSlot
+    const { selectedDate, selectedTimeSlot } = req.body;
 
 
     if (!selectedDate || !selectedTimeSlot) {
@@ -1108,3 +1255,523 @@ exports.finalizeEventDate = async (req, res) => {
   }
 };
 
+// exports.getPublicEvents = async (req, res) => {
+//   try {
+//     const events = await Event.find({ eventType: "Public" })
+//       .sort({ createdAt: -1 })
+//       .populate({ path: "createdBy", select: "first_name profilePicture" })
+//       .populate({ path: "votes.user", select: "profilePicture _id voteType" });
+
+//     if (events.length === 0) {
+//       return res.status(404).json({ status: false, message: "No public events found" });
+//     }
+
+//     const modifiedEvents = events.map(event => {
+//       const votesByDateMap = {};
+
+//       event.votes.forEach(vote => {
+//         if (!vote.date || vote.voteType !== "yes") return;
+
+//         const voteDateStr = new Date(vote.date).toISOString().split("T")[0];
+
+//         if (!votesByDateMap[voteDateStr]) {
+//           votesByDateMap[voteDateStr] = {
+//             count: 0,
+//             votersProfilePictures: new Map() 
+//           };
+//         }
+
+//         // Increment only for "yes" votes
+//         votesByDateMap[voteDateStr].count++;
+
+//         if (vote.user && vote.user.profilePicture) {
+//           votesByDateMap[voteDateStr].votersProfilePictures.set(
+//             vote.user._id.toString(),
+//             {
+//               userId: vote.user._id,
+//               profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`
+//             }
+//           );
+//         }
+//       });
+
+//       const datesWithVotes = event.dates.map(d => {
+//         const eventDateStr = new Date(d.date).toISOString().split("T")[0];
+
+//         return {
+//           date: d.date,
+//           timeSlot: d.timeSlot || "",
+//           _id: d._id,
+//           voteCount: votesByDateMap[eventDateStr]?.count || 0,
+//           votersProfilePictures: Array.from(
+//             votesByDateMap[eventDateStr]?.votersProfilePictures?.values() || []
+//           ) // Convert Map values to array
+//         };
+//       });
+
+//       const creatorProfilePictureUrl = {
+//         name: event.createdBy?.first_name || "",
+//         profilePicture: event.createdBy?.profilePicture
+//           ? `${process.env.LIVE_URL}/${event.createdBy.profilePicture.replace(/\\/g, "/")}`
+//           : ""
+//       };
+
+//       const finalizedDate = event.finalizedDate
+//         ? {
+//           date: event.finalizedDate.date || "",
+//           timeSlot: event.finalizedDate.timeSlot || ""
+//         }
+//         : { date: "", timeSlot: "" };
+
+//       return {
+//         id: event._id,
+//         name: event.name || "",
+//         location: event.location || "",
+//         description: event.description || "",
+//         invitationCustomization: event.invitationCustomization || "",
+//         type: event.type,
+//         eventType: event.eventType || "",
+//         creatorProfilePicture: creatorProfilePictureUrl,
+//         voteCount: event.votes.filter(vote => vote.voteType === "yes").length,
+//         votersProfilePictures: Array.from(
+//           new Map(
+//             event.votes
+//               .filter(vote => vote.voteType === "yes" && vote.user?.profilePicture)
+//               .map(vote => [
+//                 vote.user._id.toString(),
+//                 {
+//                   userId: vote.user._id,
+//                   profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`
+//                 }
+//               ])
+//           ).values()
+//         ),
+//         finalizedDate,
+
+//       };
+//     });
+
+//     res.status(200).json({
+//       status: true,
+//       message: "Public events fetched successfully",
+//       data: modifiedEvents
+//     });
+//   } catch (error) {
+//     console.error("Get Public Events Error:", error);
+//     res.status(500).json({ status: false, message: "Server error" });
+//   }
+// }
+
+exports.getPublicEvents = async (req, res) => {
+  try {
+    const { name } = req.query; 
+    const eventQuery = { eventType: "Public" };
+
+    // If search term is provided
+    if (name && name.trim()) {
+      const raw = name.trim();
+      const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(escaped, "i");
+
+      // Search in name, location, or description
+      eventQuery.$or = [{ name: regex }];
+    }
+
+    const events = await Event.find(eventQuery)
+      .sort({ createdAt: -1 })
+      .populate({ path: "createdBy", select: "first_name profilePicture" })
+      .populate({ path: "votes.user", select: "profilePicture _id voteType" });
+
+    if (!events.length) {
+      return res.status(200).json({
+        status: true,
+        message: "No public events found",
+        data: []
+      });
+    }
+
+    const modifiedEvents = events.map((event) => {
+      const votesByDateMap = {};
+
+      event.votes.forEach((vote) => {
+        if (!vote.date || vote.voteType !== "yes") return;
+
+        const voteDateStr = new Date(vote.date).toISOString().split("T")[0];
+
+        if (!votesByDateMap[voteDateStr]) {
+          votesByDateMap[voteDateStr] = {
+            count: 0,
+            votersProfilePictures: new Map(),
+          };
+        }
+
+        votesByDateMap[voteDateStr].count++;
+
+        if (vote.user && vote.user.profilePicture) {
+          votesByDateMap[voteDateStr].votersProfilePictures.set(
+            vote.user._id.toString(),
+            {
+              userId: vote.user._id,
+              profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`,
+            }
+          );
+        }
+      });
+
+      const datesWithVotes = event.dates.map((d) => {
+        const eventDateStr = new Date(d.date).toISOString().split("T")[0];
+        return {
+          date: d.date,
+          timeSlot: d.timeSlot || "",
+          _id: d._id,
+          voteCount: votesByDateMap[eventDateStr]?.count || 0,
+          votersProfilePictures: Array.from(
+            votesByDateMap[eventDateStr]?.votersProfilePictures?.values() || []
+          ),
+        };
+      });
+
+      const creatorProfilePictureUrl = {
+        name: event.createdBy?.first_name || "",
+        profilePicture: event.createdBy?.profilePicture
+          ? `${process.env.LIVE_URL}/${event.createdBy.profilePicture.replace(
+              /\\/g,
+              "/"
+            )}`
+          : "",
+      };
+
+      const finalizedDate = event.finalizedDate
+        ? {
+            date: event.finalizedDate.date || "",
+            timeSlot: event.finalizedDate.timeSlot || "",
+          }
+        : { date: "", timeSlot: "" };
+
+      return {
+        id: event._id,
+        name: event.name || "",
+        location: event.location || "",
+        description: event.description || "",
+        invitationCustomization: event.invitationCustomization || "",
+        type: event.type,
+        eventType: event.eventType || "",
+        creatorProfilePicture: creatorProfilePictureUrl,
+        voteCount: event.votes.filter((vote) => vote.voteType === "yes").length,
+        votersProfilePictures: Array.from(
+          new Map(
+            event.votes
+              .filter(
+                (vote) => vote.voteType === "yes" && vote.user?.profilePicture
+              )
+              .map((vote) => [
+                vote.user._id.toString(),
+                {
+                  userId: vote.user._id,
+                  profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`,
+                },
+              ])
+          ).values()
+        ),
+        finalizedDate,
+        dates: datesWithVotes,
+      };
+    });
+
+    res.status(200).json({
+      status: true,
+      message: "Public events fetched successfully",
+      data: modifiedEvents,
+    });
+  } catch (error) {
+    console.error("Get Public Events Error:", error);
+    res.status(500).json({ status: false, message: "Server error" });
+  }
+};
+
+
+exports.getPublicEventDetails = async (req, res) => {
+  try {
+    const { eventId } = req.params;
+    const event = await Event.findById(eventId)
+      .populate({ path: 'invitedUsers', select: 'profilePicture _id first_name last_name' })
+      .populate({ path: 'votes.user', select: 'profilePicture first_name last_name _id' })
+      .populate({ path: 'createdBy', select: 'first_name profilePicture' });
+
+    if (!event) {
+      return res.status(404).json({ status: false, message: "Event not found" });
+    }
+
+    const group = await Group.findOne({ eventId: eventId })
+      .populate({ path: 'eventId', select: '_id' })
+      .select('_id');
+
+    const formatWeekdayDate = (dateStr) => {
+      const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      const d = new Date(dateStr);
+      const weekday = days[d.getUTCDay()];
+
+      const year = d.getUTCFullYear();
+      const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      return `${weekday} ${year}-${month}-${day}`;
+    };
+
+    let remainingTimeMs = 0;
+    let remainingTimeText = "Voting ended";
+
+    if (event.votingTime && event.createdAt) {
+      const match = event.votingTime.match(/^(\d+)\s*hrs?$/i);
+      if (match) {
+        const hoursAllowed = parseInt(match[1], 10);
+        const votingEnd = new Date(event.createdAt.getTime() + hoursAllowed * 60 * 60 * 1000);
+        const now = new Date();
+        remainingTimeMs = votingEnd - now > 0 ? votingEnd - now : 0;
+
+        if (remainingTimeMs > 0) {
+          const hoursRemaining = Math.floor(remainingTimeMs / (1000 * 60 * 60));
+          const minutesRemaining = Math.floor((remainingTimeMs % (1000 * 60 * 60)) / (1000 * 60));
+
+          if (hoursRemaining > 0) {
+            remainingTimeText = `${hoursRemaining} h`;
+            if (minutesRemaining > 0) {
+              remainingTimeText += ` and ${minutesRemaining} min`;
+            }
+          } else if (minutesRemaining > 0) {
+            remainingTimeText = `${minutesRemaining} min`;
+          } else {
+            remainingTimeText = "Less than a minute remaining";
+          }
+
+          remainingTimeText += " remaining";
+        }
+      }
+    }
+
+    if (event.isFinalized) {
+      remainingTimeText = "Voting is no longer available — the event is already final.";
+    }
+
+    const votesByDateAndTimeSlotMap = {};
+
+    event.votes.forEach(vote => {
+      if (!vote.date || !vote.timeSlot) return;
+
+      const voteDateStr = new Date(vote.date).toISOString().split('T')[0];
+      const voteTimeSlot = vote.timeSlot;
+
+      const voteKey = `${voteDateStr}-${voteTimeSlot}`;
+
+      if (!votesByDateAndTimeSlotMap[voteKey]) {
+        votesByDateAndTimeSlotMap[voteKey] = {
+          count: 0,
+          votersProfilePictures: [],
+          userVoteTypes: {}
+        };
+      }
+
+      if (vote.voteType === 'yes') {
+        votesByDateAndTimeSlotMap[voteKey].count++;
+      }
+
+      if (vote.user && vote.voteType === 'yes' && vote.user.profilePicture) {
+        votesByDateAndTimeSlotMap[voteKey].votersProfilePictures.push({
+          userId: vote.user._id,
+          profilePicture: `${process.env.LIVE_URL}/${vote.user.profilePicture}`,
+        });
+      }
+
+      if (vote.user) {
+        votesByDateAndTimeSlotMap[voteKey].userVoteTypes[vote.user._id.toString()] = vote.voteType || "";
+      }
+    });
+
+    const datesWithVotes = event.dates.map(d => {
+      const eventDateStr = new Date(d.date).toISOString().split('T')[0];
+
+      const timeSlots = [d.timeSlot];
+      const dateVotes = timeSlots.map(timeSlot => {
+        const voteKey = `${eventDateStr}-${timeSlot}`;
+        const thisDateVotes = votesByDateAndTimeSlotMap[voteKey] || {};
+
+        return {
+          date: formatWeekdayDate(d.date),
+          timeSlot: timeSlot,
+          voteCount: thisDateVotes.count || 0,
+          voteType: "",
+          votersProfilePictures: thisDateVotes.votersProfilePictures || [],
+        };
+      });
+
+      return dateVotes;
+    }).flat();
+
+    const invitedUsersProfilePics = event.invitedUsers.map(u => ({
+      userId: u._id,
+      profilePicture: u.profilePicture ? `${process.env.LIVE_URL}/${u.profilePicture}` : '',
+      username: `${u.first_name || ""} ${u.last_name || ""}`.trim()
+    }));
+
+    const invitationCustomization = event.invitationCustomization || { premiumTheme: "Theme1" };
+
+    const isFinalized = event.isFinalized || false;
+    const finalizedData = event.finalizedDate ? {
+      date: event.finalizedDate.date || "",
+      timeSlot: event.finalizedDate.timeSlot || ""
+    } : {
+      date: "",
+      timeSlot: "",
+    };
+
+    const eventDetails = {
+      id: event._id,
+      name: event.name || "",
+      location: event.location || "",
+      eventType: event.eventType || "",
+      description: event.description || "",
+      invitationCustomization: invitationCustomization,
+      invitedUsersCount: event.invitedUsers.length || 0,
+      invitedUsersProfilePics: invitedUsersProfilePics || [],
+      remainingVotingTime: remainingTimeText || "Voting ended",
+      dates: datesWithVotes || [],
+      isFinalized: isFinalized,
+      finalizedDate: finalizedData || '',
+      type: event.eventType || "",
+      groupId: group?._id || ''
+    };
+
+    res.status(200).json({ status: true, message: 'Event Fetched Successfully', data: eventDetails });
+  } catch (error) {
+    console.error("Get Public Event Details Error:", error);
+    return res.status(500).json({ status: false, message: "Server error" });
+  }
+}
+
+exports.shareEvent = async (req, res) => {
+  try {
+    const { eventId } = req.params;
+    const event = await Event.findById(eventId);
+
+    if (!event) {
+      return res.status(404).json({ status: false, message: "Event not found" });
+    }
+
+    const { name } = req.query;
+    const userQuery = { status: true };
+    if (name && name.trim()) {
+      const raw = name.trim();
+      const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      userQuery.$or = [
+        { first_name: regex },
+        { last_name: regex },
+        { $expr: { $regexMatch: { input: { $concat: ["$first_name", " ", "$last_name"] }, regex: raw, options: "i" } } }
+      ];
+    }
+
+    const users = await User.find(userQuery, 'first_name last_name profilePicture')
+      .sort({ first_name: 1 });
+      const baseUrl =
+      process.env.NODE_ENV === "production"
+          ? process.env.LIVE_URL
+          : process.env.LOCAL_URL;
+    const data = users.map(user => ({
+      userId: user._id,
+      name: `${user.first_name || ""} ${user.last_name || ""}`.trim(),
+      profilePicture: user.profilePicture
+        ? `${baseUrl}/${user.profilePicture.replace(/\\/g, "/")}`
+        : ""
+    }));
+
+    return res.status(200).json({
+      status: true,
+      message: "Users fetched successfully",
+      data
+    });
+  } catch (error) {
+    console.error("Share Event Error:", error);
+    return res.status(500).json({ status: false, message: "Server error" });
+  }
+}
+
+exports.shareEventUser = async (req, res) => {
+  try {
+    const { eventId } = req.params;
+    const { userIds } = req.body; 
+
+    if (!userIds || !Array.isArray(userIds) || userIds.length === 0) {
+      return res.status(400).json({ status: false, message: "User ID's array is required" });
+    }
+
+    const event = await Event.findById(eventId);
+    if (!event) {
+      return res.status(404).json({ status: false, message: "Event not found" });
+    }
+
+    // Add multiple users to invitedUsers (avoid duplicates)
+    const existingUserIds = new Set(event.invitedUsers.map(id => id.toString()));
+    const newUserIds = userIds.filter(userId => !existingUserIds.has(userId.toString()));
+
+    if (newUserIds.length === 0) {
+      return res.status(200).json({ status: true, message: "All users are already invited" });
+    }
+
+    event.invitedUsers.push(...newUserIds);
+    await event.save();
+
+    // Get details of the newly added users
+    const addedUsers = await User.find({ _id: { $in: newUserIds } }, 'first_name last_name profilePicture');
+    const invitedUsersDetails = addedUsers.map(user => ({
+      userId: user._id,
+      name: `${user.first_name || ""} ${user.last_name || ""}`.trim(),
+      profilePicture: user.profilePicture
+        ? `${process.env.LIVE_URL}/${user.profilePicture.replace(/\\/g, "/")}`
+        : ""
+    }));
+
+    const notificationTitle = "You've been invited!";
+    const notificationBody = `${event.name || "An event"} has been shared with you.`;
+    const notificationData = {
+      type: "EVENT_INVITE",
+      eventId: event._id.toString(),
+      eventName: event.name || "",
+      invitedBy: req?.user?.id ? String(req.user.id) : "",
+    };
+
+    const pushNotifications = newUserIds.map((userId) =>
+      sendPushNotification({
+        userId: userId.toString(),
+        title: notificationTitle,
+        body: notificationBody,
+        data: notificationData,
+      }).catch((error) => {
+        console.error("Share Event User Push Error:", { userId, error: error.message });
+      })
+    );
+
+    const inAppNotifications = newUserIds.map((userId) =>
+      createNotification(userId, notificationTitle, notificationBody)
+    );
+
+    await Promise.all([...pushNotifications, ...inAppNotifications]);
+
+    return res.status(200).json({
+      status: true,
+      message: `Invite to users shared successfully`,
+      data: {
+        eventId: event._id,
+        eventName: event.name,
+        addedUsers: newUserIds.length,
+        invitedUsers: event.invitedUsers,
+        // invitedUsersDetails: invitedUsersDetails
+      }
+    });
+  } catch (error) {
+    console.error("Share Event User Error:", error);
+    return res.status(500).json({
+      status: false,
+      message: "Server error",
+      error: error.message
+    });
+  }
+}
